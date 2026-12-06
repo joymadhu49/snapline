@@ -49,7 +49,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         // the window 2 points short, so a shot that fit was shown at 99.6%
         // and resampled instead of pixel for pixel.
         let chrome = EditorToolbar.height + EditorStatusBar.height + 2 + 48
-        let fit = min(maxW / max(imgW, 1), (maxH - chrome) / max(imgH, 1), 1)
+        // A small shot opens enlarged, up to twice its size, so the window
+        // is sized for the shot as it will be shown; resizing the window
+        // enlarges it further.
+        let largest: CGFloat = state.fillsWindow ? 2 : 1
+        let fit = min(maxW / max(imgW, 1), (maxH - chrome) / max(imgH, 1), largest)
         // The window opens wide enough for the fully spelled out toolbar when
         // the screen allows, and can never be made narrower than the compact
         // toolbar, so the toolbar is never squeezed past what it can show.
@@ -147,6 +151,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
             if flags == [.command] && key == "c" { self.copyResult(); return nil }
             if flags == [.command] && key == "s" { self.saveResult(); return nil }
             if flags == [.command] && key == "w" { window.close(); return nil }
+            if flags == [.command] && key == "0" { self.state.fillsWindow = true; return nil }
+            if flags == [.command] && key == "1" { self.state.fillsWindow = false; return nil }
             if flags == [.command] && (event.keyCode == 36 || event.keyCode == 76) { self.done(); return nil }
             // Arrow keys move the selected mark a point at a time, ten with Shift.
             if flags.isEmpty || flags == [.shift], self.state.selectedID != nil,
@@ -764,6 +770,7 @@ struct EditorStatusBar: View {
 
     @ObservedObject var state: EditorState
     let zoom: CGFloat
+    @State private var zoomHovered = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -786,9 +793,21 @@ struct EditorStatusBar: View {
                 }
             }
             Spacer(minLength: 12)
-            Text("\(Int((zoom * state.captureScale * 100).rounded()))%")
-                .monospacedDigit()
-                .help("Shown at this size of the capture's actual points")
+            Button { state.fillsWindow.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: state.fillsWindow ? "arrow.up.left.and.arrow.down.right" : "1.magnifyingglass")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text("\(Int((zoom * state.captureScale * 100).rounded()))%")
+                        .monospacedDigit()
+                }
+                .foregroundStyle(.white.opacity(zoomHovered ? 0.85 : 0.45))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { zoomHovered = $0 }
+            .help(state.fillsWindow
+                  ? "Filling the window. Click for actual size (⌘1)"
+                  : "Actual size. Click to fill the window (⌘0)")
         }
         .font(.system(size: 11, weight: .medium))
         .foregroundStyle(.white.opacity(0.45))

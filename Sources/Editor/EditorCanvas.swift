@@ -11,6 +11,9 @@ struct CanvasLayout: Equatable {
     /// Padding in pixels around the image inside the document.
     var pad: CGFloat = 0
 
+    /// How many times its real size a small shot may be enlarged to.
+    static let maxEnlargement: CGFloat = 4
+
     func viewPoint(fromPX px: CGPoint) -> CGPoint {
         CGPoint(x: docOrigin.x + (px.x + pad) * scale, y: docOrigin.y + (px.y + pad) * scale)
     }
@@ -30,9 +33,14 @@ struct CanvasLayout: Equatable {
         let margin: CGFloat = 24
         let availW = max(100, size.width - margin * 2)
         let availH = max(100, size.height - margin * 2)
-        // Never past the capture's real size: a Retina shot is shown at most
-        // one image pixel per screen pixel, not blown up and blurred.
-        let scale = min(availW / doc.width, availH / doc.height, 1 / max(1, state.captureScale))
+        // A shot larger than the window is shrunk to fit. A smaller one is
+        // enlarged to fill it, since a small shot left at its real size in
+        // the middle of a big window is hard to mark up, but only so far: a
+        // tiny shot blown up without limit is mush. With filling off, a shot
+        // is never shown past one image pixel per screen pixel.
+        let actual = 1 / max(1, state.captureScale)
+        let limit = state.fillsWindow ? actual * CanvasLayout.maxEnlargement : actual
+        let scale = min(availW / doc.width, availH / doc.height, limit)
         let viewW = doc.width * scale
         let viewH = doc.height * scale
         // On whole screen pixels, so a shot shown at full size is copied to
@@ -121,6 +129,19 @@ final class CanvasBuffer {
     }
 
     deinit { memory.deallocate() }
+
+    /// Copies `device` (device pixels, top left origin) from a buffer of the
+    /// same size, row by row.
+    func copy(_ device: CGRect, from other: CanvasBuffer) {
+        guard other.width == width, other.height == height else { return }
+        let x = max(0, Int(device.minX)), y = max(0, Int(device.minY))
+        let w = min(width - x, Int(device.width)), h = min(height - y, Int(device.height))
+        guard w > 0, h > 0 else { return }
+        for row in y..<(y + h) {
+            let offset = row * bytesPerRow + x * 4
+            memcpy(memory + offset, other.memory + offset, w * 4)
+        }
+    }
 
     /// The pixels of `device` (device pixels, top left origin) as an image
     /// that reads straight from the buffer. Only good until the next paint,
@@ -233,11 +254,11 @@ class EditorCanvasNSView: NSView {
 
     // MARK: Drawing
 
-    /// Marks as they should be painted right now: the one being typed is
-    /// left to the text field, the one in hand replaces its stored self, and
-    /// a new one goes on top.
-    private var paintedAnnotations: [Annotation] {
-        var visible = state.annotations.filter { $0.id != state.editingTextID }
+    /// Stored marks from `first` up as they should be painted right now: the
+    /// one being typed is left to the text field, the one in hand replaces
+    /// its stored self, and a new one goes on top.
+    private func painted(from first: Int) -> [Annotation] {
+        var visible = state.annotations[first...].filter { $0.id != state.editingTextID }
         if let live, let index = visible.firstIndex(where: { $0.id == live.id }) {
             visible[index] = live
         }
@@ -278,7 +299,7 @@ class EditorCanvasNSView: NSView {
                           width: device.width / backing, height: device.height / backing)
         guard !area.isEmpty else { return }
 
-        paint(area, into: buffer.context, backing: backing)
+        paint(area, device: device, into: buffer)
 
         guard let image = buffer.image(of: device) else { return }
         target.saveGState()
@@ -289,7 +310,53 @@ class EditorCanvasNSView: NSView {
         target.restoreGState()
     }
 
-    private func paint(_ area: CGRect, into cg: CGContext, backing: CGFloat) {
+    /// The canvas colour, the backdrop, the shot, and every mark under the
+    /// one in hand, at the size shown. Scaling the shot well and laying soft
+    /// shadows under large marks are what a repaint costs, more so when a
+    /// small shot is enlarged, and none of that changes while a mark is drawn
+    /// or moved. So it is painted once per change to the document, and a
+    /// repaint copies the part it needs and draws only what is in hand.
+    private var kept: CanvasBuffer?
+    private var keptFor: (image: CGImage, layout: CanvasLayout, revision: Int, marks: Int, typing: UUID?)?
+
+    private func kept(matching buffer: CanvasBuffer, marks: Int) -> CanvasBuffer? {
+        let fits = kept.map { $0.width == buffer.width && $0.height == buffer.height && $0.backing == buffer.backing } ?? false
+        if fits, let kept, let made = keptFor, made.image === state.baseImage, made.layout == layout,
+           made.revision == state.documentRevision, made.marks == marks, made.typing == state.editingTextID {
+            return kept
+        }
+        guard let fresh = fits ? kept : CanvasBuffer(width: buffer.width, height: buffer.height,
+                                                     backing: buffer.backing) else { return nil }
+        let cg = fresh.context
+        let previous = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+        defer { NSGraphicsContext.current = previous }
+        cg.saveGState()
+        cg.setFillColor(EditorPalette.canvas.cgColor)
+        cg.fill(CGRect(x: 0, y: 0, width: CGFloat(fresh.width) / fresh.backing,
+                       height: CGFloat(fresh.height) / fresh.backing))
+        if layout.scale > 0 {
+            cg.translateBy(x: layout.docOrigin.x, y: layout.docOrigin.y)
+            cg.scaleBy(x: layout.scale, y: layout.scale)
+            cg.clip(to: CGRect(origin: .zero, size: state.documentSize))
+            EditorRenderer.drawDocument(state, annotations: state.annotations[..<marks].filter { $0.id != state.editingTextID },
+                                        shadowScale: layout.scale * fresh.backing)
+        }
+        cg.restoreGState()
+        kept = fresh
+        keptFor = (state.baseImage, layout, state.documentRevision, marks, state.editingTextID)
+        return fresh
+    }
+
+    private func paint(_ area: CGRect, device: CGRect, into buffer: CanvasBuffer) {
+        // Marks under the one being moved are kept; it and those over it are
+        // drawn fresh. With nothing being moved, every stored mark is kept.
+        let stored = state.annotations.count
+        let inHand = live.flatMap { live in state.annotations.firstIndex { $0.id == live.id } } ?? stored
+        // While the window is resized the zoom changes on every step, so the
+        // shot is drawn straight in at draft quality and nothing is kept.
+        let kept = inLiveResize ? nil : kept(matching: buffer, marks: inHand)
+        let cg = buffer.context
         let previous = NSGraphicsContext.current
         NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
         defer { NSGraphicsContext.current = previous }
@@ -297,8 +364,12 @@ class EditorCanvasNSView: NSView {
         cg.saveGState()
         defer { cg.restoreGState() }
         cg.clip(to: area)
-        cg.setFillColor(EditorPalette.canvas.cgColor)
-        cg.fill(area)
+        if let kept {
+            buffer.copy(device, from: kept)
+        } else {
+            cg.setFillColor(EditorPalette.canvas.cgColor)
+            cg.fill(area)
+        }
         guard layout.scale > 0 else { return }
 
         cg.translateBy(x: layout.docOrigin.x, y: layout.docOrigin.y)
@@ -307,9 +378,12 @@ class EditorCanvasNSView: NSView {
                              y: (area.minY - layout.docOrigin.y) / layout.scale,
                              width: area.width / layout.scale, height: area.height / layout.scale)
         cg.clip(to: CGRect(origin: .zero, size: state.documentSize))
-        EditorRenderer.drawDocument(state, annotations: paintedAnnotations,
-                                    shadowScale: layout.scale * backing, visible: visible,
-                                    quality: inLiveResize ? .low : .high)
+        let shadowScale = layout.scale * buffer.backing
+        if kept == nil {
+            EditorRenderer.drawBackdrop(state, shadowScale: shadowScale, visible: visible, quality: .low)
+        }
+        EditorRenderer.drawMarks(state, annotations: painted(from: kept == nil ? 0 : inHand),
+                                 shadowScale: shadowScale, visible: visible)
         drawCropOverlay(in: cg)
         drawSelectionChrome(in: cg)
     }

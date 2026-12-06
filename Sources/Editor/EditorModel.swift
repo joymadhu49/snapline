@@ -225,6 +225,11 @@ final class EditorState: ObservableObject {
         didSet { UserDefaults.standard.set(Double(strokeChoice), forKey: "editorLastStroke") }
     }
     @Published var selectedID: UUID?
+    /// A shot smaller than the window is enlarged to fill it, which is the
+    /// easier size to mark up. Off shows it at its real size. Remembered.
+    @Published var fillsWindow: Bool = UserDefaults.standard.object(forKey: "editorFillsWindow") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(fillsWindow, forKey: "editorFillsWindow") }
+    }
     @Published var cropDraft: CGRect?
     @Published var background = BackgroundConfig() { didSet { documentRevision &+= 1 } }
     @Published var editingTextID: UUID?
