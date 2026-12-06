@@ -187,6 +187,7 @@ struct EditorCanvasTest {
         testRedactionCarriesNothing()
         testExportAndScreenAgree()
         testInteraction()
+        testFillsWindow()
         benchmark()
         print(failures == 0 ? "\nAll editor checks passed" : "\n\(failures) editor check(s) FAILED")
         exit(failures == 0 ? 0 : 1)
@@ -314,6 +315,9 @@ struct EditorCanvasTest {
     @MainActor static func testInteraction() {
         print("\nInteraction")
         let state = EditorState(capture: Capture(image: shot(width: 1400, height: 900, code: "4829"), scale: 2))
+        // Exact pixel arithmetic below, so at the shot's real size.
+        state.fillsWindow = false
+        defer { state.fillsWindow = true }
         let (window, canvas) = host(state, size: CGSize(width: 800, height: 560))
         var published = 0
         let watcher = state.objectWillChange.sink { _ in published += 1 }
@@ -419,6 +423,98 @@ struct EditorCanvasTest {
 
         write(snapshot(canvas).cgImage!, "interaction.png")
         _ = (window, watcher)
+    }
+
+    /// A shot smaller than the window is enlarged to fill it, the mouse still
+    /// lands on the right pixel when it is, and drawing on it stays cheap.
+    @MainActor static func testFillsWindow() {
+        print("\nFilling the window")
+        let size = CGSize(width: 1300, height: 860)
+        let state = EditorState(capture: Capture(image: shot(width: 1000, height: 600, code: "4829"), scale: 2))
+        state.fillsWindow = true
+        state.choose(.rect)
+        let (window, canvas) = host(state, size: size)
+        check(abs(canvas.layout.docSize.width - (size.width - 48)) < 0.01, "a small shot is enlarged to the window's width")
+        check(canvas.layout.docSize.height <= size.height - 48, "and stays inside its height")
+        check(abs(canvas.layout.docOrigin.x - 24) < 0.51, "it is centred with the usual margin")
+
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: CGPoint(x: 100, y: 80), on: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: 500, y: 300), on: canvas))
+        canvas.mouseDragged(with: mouse(.leftMouseDragged, at: CGPoint(x: 900, y: 520), on: canvas))
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: CGPoint(x: 900, y: 520), on: canvas))
+        let drawn = state.annotations.last?.boundingRect ?? .zero
+        check(abs(drawn.minX - 100) < 0.01 && abs(drawn.minY - 80) < 0.01
+              && abs(drawn.maxX - 900) < 0.01 && abs(drawn.maxY - 520) < 0.01,
+              "the mouse lands on the same image pixel when the shot is enlarged")
+        write(snapshot(canvas).cgImage!, "fills-window.png")
+
+        // The enlarged shot against the exported file, brought to the same size.
+        let exported = EditorRenderer.render(state: state)!
+        let onScreen = snapshot(canvas).cgImage!
+        let backing = CGFloat(onScreen.width) / canvas.bounds.width
+        let origin = canvas.layout.docOrigin, shown = canvas.layout.docSize
+        let crop = onScreen.cropping(to: CGRect(x: origin.x * backing, y: origin.y * backing,
+                                                width: shown.width * backing, height: shown.height * backing).integral)!
+        let scaled = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        scaled.interpolationQuality = .high
+        scaled.draw(exported, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+        let pa = pixels(crop), pb = pixels(scaled.makeImage()!)
+        var total = 0
+        for index in 0..<min(pa.count, pb.count) { total += abs(Int(pa[index]) - Int(pb[index])) }
+        let mean = Double(total) / Double(max(1, min(pa.count, pb.count)))
+        print(String(format: "      enlarged canvas against the enlarged export: mean difference %.3f of 255", mean))
+        check(mean < 2.0, "the enlarged shot is the same picture as the exported file")
+
+        // A tiny shot stops at four times its size instead of turning to mush.
+        let tiny = EditorState(capture: Capture(image: shot(width: 200, height: 120, code: "4829"), scale: 2))
+        tiny.fillsWindow = true
+        let (tinyWindow, tinyCanvas) = host(tiny, size: size)
+        check(tinyCanvas.layout.scale == 2, "a tiny shot is enlarged four times at most")
+
+        // Speed: a mouse move while drawing on the enlarged shot.
+        state.choose(.arrow)
+        settle()
+        let bitmap = CGContext(data: nil, width: Int(size.width * 2), height: Int(size.height * 2),
+                               bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        bitmap.translateBy(x: 0, y: CGFloat(bitmap.height))
+        bitmap.scaleBy(x: 2, y: -2)
+        func paint(_ rect: CGRect) {
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: true)
+            bitmap.saveGState()
+            bitmap.clip(to: rect)
+            canvas.draw(rect)
+            bitmap.restoreGState()
+            NSGraphicsContext.current = nil
+        }
+        paint(canvas.bounds)
+        let full = (0..<5).map { _ in milliseconds { paint(canvas.bounds) } }.min()!
+        canvas.mouseDown(with: mouse(.leftMouseDown, at: CGPoint(x: 150, y: 120), on: canvas))
+        var times: [Double] = []
+        for step in 1...120 {
+            canvas.invalidated.removeAll()
+            canvas.mouseDragged(with: mouse(.leftMouseDragged,
+                                            at: CGPoint(x: 150 + CGFloat(step) * 4, y: 120 + CGFloat(step) * 2.5), on: canvas))
+            let dirty = canvas.invalidated.reduce(CGRect.null) { $0.union($1) }.intersection(canvas.bounds)
+            guard !dirty.isNull else { continue }
+            times.append(milliseconds { paint(dirty) })
+        }
+        canvas.mouseUp(with: mouse(.leftMouseUp, at: CGPoint(x: 630, y: 420), on: canvas))
+        times.sort()
+        let median = times[times.count / 2], worst = times[Int(Double(times.count) * 0.95)]
+        print(String(format: "      enlarged: whole canvas %.2f ms, per mouse move median %.2f ms, 95th %.2f ms", full, median, worst))
+        check(median < 4, "a mouse move on an enlarged shot repaints in well under a frame")
+
+        // Turned off, the shot is back at one image pixel per screen pixel.
+        state.fillsWindow = false
+        settle()
+        check(canvas.layout.scale == 0.5, "with filling off the shot is shown at its real size")
+        state.fillsWindow = true
+        settle()
+        check(canvas.layout.scale > 0.5, "and turning it back on enlarges it again")
+        _ = (window, tinyWindow)
     }
 
     /// Times what one mouse move costs while drawing on a full screen Retina

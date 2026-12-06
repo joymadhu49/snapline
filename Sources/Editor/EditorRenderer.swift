@@ -86,6 +86,15 @@ enum EditorRenderer {
     static func drawDocument(_ source: some RenderSource, annotations: [Annotation],
                              shadowScale: CGFloat = 1, visible: CGRect? = nil,
                              quality: CGInterpolationQuality = .high) {
+        drawBackdrop(source, shadowScale: shadowScale, visible: visible, quality: quality)
+        drawMarks(source, annotations: annotations, shadowScale: shadowScale, visible: visible)
+    }
+
+    /// The backdrop and the shot, with no marks. On its own so the canvas can
+    /// keep the result: scaling the shot is most of what a repaint costs, and
+    /// it only changes when the shot, the background, or the zoom does.
+    static func drawBackdrop(_ source: some RenderSource, shadowScale: CGFloat = 1, visible: CGRect? = nil,
+                             quality: CGInterpolationQuality = .high) {
         guard let context = NSGraphicsContext.current else { return }
         let cg = context.cgContext
         let pad = source.padding
@@ -134,7 +143,13 @@ enum EditorRenderer {
         } else {
             drawImage(source.baseImage, in: imageRect)
         }
+    }
 
+    /// The marks, over whatever is already in the context.
+    static func drawMarks(_ source: some RenderSource, annotations: [Annotation],
+                          shadowScale: CGFloat = 1, visible: CGRect? = nil) {
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        let pad = source.padding
         // Annotations are stored relative to the image, offset by the padding.
         cg.saveGState()
         cg.translateBy(x: pad, y: pad)
