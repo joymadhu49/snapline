@@ -4,7 +4,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 
 enum EditorTool: String, CaseIterable, Identifiable {
-    case select, arrow, line, rect, ellipse, freehand, highlight, text, counter, redact, crop
+    case select, arrow, line, rect, ellipse, freehand, highlight, text, counter, redact, pixelate, crop
     var id: String { rawValue }
 
     var symbol: String {
@@ -18,7 +18,8 @@ enum EditorTool: String, CaseIterable, Identifiable {
         case .highlight: return "highlighter"
         case .text: return "textformat"
         case .counter: return "1.circle"
-        case .redact: return "checkerboard.rectangle"
+        case .redact: return "rectangle.fill"
+        case .pixelate: return "checkerboard.rectangle"
         case .crop: return "crop"
         }
     }
@@ -35,7 +36,8 @@ enum EditorTool: String, CaseIterable, Identifiable {
         case .highlight: name = "Highlighter"
         case .text: name = "Text"
         case .counter: name = "Numbered counter"
-        case .redact: name = "Pixelate area"
+        case .redact: name = "Redact with a solid bar"
+        case .pixelate: name = "Pixelate area"
         case .crop: name = "Crop"
         }
         return "\(name) (\(key.uppercased()))"
@@ -54,13 +56,17 @@ enum EditorTool: String, CaseIterable, Identifiable {
         case .text: return "t"
         case .counter: return "n"
         case .redact: return "b"
+        case .pixelate: return "x"
         case .crop: return "c"
         }
     }
 }
 
 struct Annotation: Identifiable {
-    enum Kind { case arrow, line, rect, ellipse, freehand, highlight, text, counter, redact }
+    /// `redact` is an opaque bar. `pixelate` is a mosaic that only looks like
+    /// pixelation: its squares are made from the area's background colour and
+    /// noise, never from the pixels underneath, so nothing can be read back.
+    enum Kind { case arrow, line, rect, ellipse, freehand, highlight, text, counter, redact, pixelate }
 
     let id: UUID
     var kind: Kind
@@ -73,6 +79,9 @@ struct Annotation: Identifiable {
     var color: NSColor = .systemRed
     var lineWidth: CGFloat = 6
     var fontSize: CGFloat = 34
+    /// Fixes the mosaic's noise, so a pixelated area looks the same on every
+    /// redraw and in the exported file.
+    var seed = UInt64.random(in: .min ... .max)
 
     init(kind: Kind, start: CGPoint, end: CGPoint) {
         self.id = UUID()
@@ -101,6 +110,32 @@ struct Annotation: Identifiable {
 
     var counterRadius: CGFloat { fontSize * 0.72 }
 
+    /// Blur of the soft shadow under the ink, in image pixels. Zero for the
+    /// kinds that are drawn flat.
+    var shadowBlur: CGFloat {
+        switch kind {
+        case .line, .arrow, .rect, .ellipse, .freehand: return max(3, lineWidth * 1.1)
+        case .text: return fontSize * 0.14
+        case .counter: return counterRadius * 0.35
+        case .highlight, .redact, .pixelate: return 0
+        }
+    }
+
+    /// Everything the mark paints, ink and shadow. The canvas repaints only
+    /// this much while a mark is drawn or moved, and the renderer sizes the
+    /// shadow layer to it instead of to the whole shot.
+    var drawBounds: CGRect {
+        let reach: CGFloat
+        switch kind {
+        case .arrow: reach = max(lineWidth * 1.9, 8) + lineWidth
+        case .line, .rect, .ellipse, .freehand: reach = lineWidth
+        case .text, .counter: reach = 2
+        case .highlight, .redact, .pixelate: reach = 1
+        }
+        let margin = reach + shadowBlur * 2.5 + 2
+        return boundingRect.insetBy(dx: -margin, dy: -margin)
+    }
+
     var textSize: CGSize {
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)]
         let measured = (text.isEmpty ? "Text" : text).size(withAttributes: attributes)
@@ -115,7 +150,7 @@ struct Annotation: Identifiable {
             let outer = boundingRect.insetBy(dx: -tolerance, dy: -tolerance)
             let inner = boundingRect.insetBy(dx: tolerance + lineWidth, dy: tolerance + lineWidth)
             return outer.contains(point) && !(inner.width > 0 && inner.height > 0 && inner.contains(point))
-        case .highlight, .redact:
+        case .highlight, .redact, .pixelate:
             return boundingRect.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
         case .freehand:
             return path.contains { hypot($0.x - point.x, $0.y - point.y) <= tolerance + lineWidth * 2 }
@@ -161,7 +196,11 @@ struct BackgroundConfig {
 
 /// Observable editor document.
 final class EditorState: ObservableObject {
-    @Published var baseImage: CGImage
+    @Published var baseImage: CGImage { didSet { documentRevision &+= 1 } }
+    /// Goes up whenever what would be exported changes. Switching tools,
+    /// selecting, and typing do not count, so a result rendered ahead of time
+    /// stays good through them.
+    private(set) var documentRevision = 0
     let captureScale: CGFloat
     var savedURL: URL?
     /// The on-disk file the capture came in as, saved folder or internal cache.
@@ -169,7 +208,7 @@ final class EditorState: ObservableObject {
     /// that already points at this capture hands out the edited image.
     var sourceFileURL: URL?
 
-    @Published var annotations: [Annotation] = []
+    @Published var annotations: [Annotation] = [] { didSet { documentRevision &+= 1 } }
     // The last tool, colour, and stroke carry over to the next capture, so a
     // run of shots marked up the same way needs no setup each time.
     @Published var tool: EditorTool = EditorState.remembered.tool {
@@ -186,10 +225,11 @@ final class EditorState: ObservableObject {
         didSet { UserDefaults.standard.set(Double(strokeChoice), forKey: "editorLastStroke") }
     }
     @Published var selectedID: UUID?
-    @Published var draft: Annotation?
     @Published var cropDraft: CGRect?
-    @Published var background = BackgroundConfig()
+    @Published var background = BackgroundConfig() { didSet { documentRevision &+= 1 } }
     @Published var editingTextID: UUID?
+    /// What the text field holds while `editingTextID` is set.
+    @Published var editingText = ""
 
     var counterNext = 1
 
@@ -223,7 +263,8 @@ final class EditorState: ObservableObject {
 
     private var undoStack: [Snapshot] = []
     private var redoStack: [Snapshot] = []
-    private var cachedPixelated: CGImage?
+    private var cachedSampler: ColorSampler?
+    private var lastNudge: (id: UUID, time: TimeInterval)?
 
     init(capture: Capture) {
         self.baseImage = capture.image
@@ -239,11 +280,12 @@ final class EditorState: ObservableObject {
     var strokePixels: CGFloat { strokeChoice * captureScale }
     var fontPixels: CGFloat { (strokeChoice * 5 + 8) * captureScale }
 
-    var pixelatedImage: CGImage {
-        if let cachedPixelated { return cachedPixelated }
-        let generated = EditorRenderer.pixelate(baseImage) ?? baseImage
-        cachedPixelated = generated
-        return generated
+    /// Built the first time a pixelated area needs it, then kept until the
+    /// image itself changes.
+    var sampler: ColorSampler? {
+        if let cachedSampler { return cachedSampler }
+        cachedSampler = ColorSampler(image: baseImage)
+        return cachedSampler
     }
 
     // MARK: Undo
@@ -270,7 +312,7 @@ final class EditorState: ObservableObject {
     }
 
     private func restore(_ snapshot: Snapshot) {
-        if baseImage !== snapshot.image { cachedPixelated = nil }
+        if baseImage !== snapshot.image { cachedSampler = nil }
         baseImage = snapshot.image
         annotations = snapshot.annotations
         counterNext = snapshot.counterNext
@@ -303,6 +345,42 @@ final class EditorState: ObservableObject {
         annotations.first { $0.id == id }
     }
 
+    /// Arrow keys move the selected mark. A run of presses on the same mark
+    /// is one undo step, not one per press.
+    func nudgeSelected(by delta: CGPoint) {
+        guard let selectedID, editingTextID == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastNudge?.id != selectedID || now - (lastNudge?.time ?? 0) > 0.8 { pushUndo() }
+        lastNudge = (selectedID, now)
+        updateSelected { $0.translate(by: delta) }
+    }
+
+    // MARK: Text editing
+
+    func beginTextEditing(_ id: UUID) {
+        editingText = annotation(with: id)?.text ?? ""
+        selectedID = id
+        editingTextID = id
+    }
+
+    func commitTextEditing() {
+        guard let editingID = editingTextID else { return }
+        let trimmed = editingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let index = annotations.firstIndex(where: { $0.id == editingID }) {
+            let old = annotations[index].text
+            // A new label was given its undo step when it was placed; editing
+            // an existing one needs its own.
+            if !old.isEmpty, old != trimmed { pushUndo() }
+            if trimmed.isEmpty {
+                annotations.remove(at: index)
+                if selectedID == editingID { selectedID = nil }
+            } else if old != trimmed {
+                annotations[index].text = trimmed
+            }
+        }
+        editingTextID = nil
+    }
+
     func applyCrop() {
         guard let cropDraft else { return }
         let rect = cropDraft.intersection(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight)).integral
@@ -312,7 +390,7 @@ final class EditorState: ObservableObject {
         }
         pushUndo()
         baseImage = cropped
-        cachedPixelated = nil
+        cachedSampler = nil
         let delta = CGPoint(x: -rect.origin.x, y: -rect.origin.y)
         annotations = annotations.map { annotation in
             var copy = annotation
@@ -321,5 +399,66 @@ final class EditorState: ObservableObject {
         }
         self.cropDraft = nil
         tool = .select
+    }
+}
+
+/// A thumbnail of the shot that pixelated areas take their colour from.
+/// Immutable once built, so the export can read it off the main thread.
+final class ColorSampler {
+    private let width: Int
+    private let height: Int
+    private let pixels: [UInt8]
+    /// Thumbnail pixels per image pixel.
+    private let scaleX: CGFloat
+    private let scaleY: CGFloat
+
+    init?(image: CGImage, maxSide: CGFloat = 200) {
+        guard image.width > 0, image.height > 0 else { return nil }
+        let factor = min(1, maxSide / CGFloat(max(image.width, image.height)))
+        let width = max(1, Int((CGFloat(image.width) * factor).rounded()))
+        let height = max(1, Int((CGFloat(image.height) * factor).rounded()))
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        self.width = width
+        self.height = height
+        self.pixels = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self),
+                                                count: width * height * 4))
+        self.scaleX = CGFloat(width) / CGFloat(image.width)
+        self.scaleY = CGFloat(height) / CGFloat(image.height)
+    }
+
+    /// The middle colour of an area given in image pixels, top left origin.
+    /// For text on a plain backdrop that is the backdrop: the letters are the
+    /// minority of the pixels, so they do not move it.
+    func median(in rect: CGRect) -> (red: CGFloat, green: CGFloat, blue: CGFloat) {
+        let x0 = min(width - 1, max(0, Int((rect.minX * scaleX).rounded(.down))))
+        let y0 = min(height - 1, max(0, Int((rect.minY * scaleY).rounded(.down))))
+        let x1 = min(width, max(x0 + 1, Int((rect.maxX * scaleX).rounded(.up))))
+        let y1 = min(height, max(y0 + 1, Int((rect.maxY * scaleY).rounded(.up))))
+        var histogram = [[Int]](repeating: [Int](repeating: 0, count: 256), count: 3)
+        for y in y0..<y1 {
+            var offset = (y * width + x0) * 4
+            for _ in x0..<x1 {
+                histogram[0][Int(pixels[offset])] += 1
+                histogram[1][Int(pixels[offset + 1])] += 1
+                histogram[2][Int(pixels[offset + 2])] += 1
+                offset += 4
+            }
+        }
+        let half = ((x1 - x0) * (y1 - y0) + 1) / 2
+        func middle(_ bins: [Int]) -> CGFloat {
+            var seen = 0
+            for (value, count) in bins.enumerated() {
+                seen += count
+                if seen >= half { return CGFloat(value) / 255 }
+            }
+            return 0.5
+        }
+        return (middle(histogram[0]), middle(histogram[1]), middle(histogram[2]))
     }
 }

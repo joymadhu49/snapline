@@ -17,8 +17,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     // twice), 200 to 300 ms of frozen UI on a Retina shot. Now the result is
     // rendered once per edit, encoded once, off the main thread, and reused.
     private var stateObserver: AnyCancellable?
-    /// Bumped on every document change; cached results are valid for one revision.
-    private var revision = 0
+    /// Cached results are valid for one revision of the document.
+    private var revision: Int { state.documentRevision }
     private var rendered: (revision: Int, image: CGImage)?
     private var encodedPNG: (revision: Int, data: Data)?
     /// The file a drag last wrote, reused while nothing has changed since.
@@ -44,8 +44,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         let maxH = screen.visibleFrame.height * 0.82
         let imgW = CGFloat(state.baseImage.width) / state.captureScale
         let imgH = CGFloat(state.baseImage.height) / state.captureScale
-        // Toolbar and status bar take 80 points; 48 more keeps the shot off the edges.
-        let chrome = EditorToolbar.height + EditorStatusBar.height + 48
+        // Toolbar and status bar take 80 points and the two hairlines 2; 48
+        // more keeps the shot off the edges. Leaving the hairlines out opened
+        // the window 2 points short, so a shot that fit was shown at 99.6%
+        // and resampled instead of pixel for pixel.
+        let chrome = EditorToolbar.height + EditorStatusBar.height + 2 + 48
         let fit = min(maxW / max(imgW, 1), (maxH - chrome) / max(imgH, 1), 1)
         // The window opens wide enough for the fully spelled out toolbar when
         // the screen allows, and can never be made narrower than the compact
@@ -145,6 +148,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
             if flags == [.command] && key == "s" { self.saveResult(); return nil }
             if flags == [.command] && key == "w" { window.close(); return nil }
             if flags == [.command] && (event.keyCode == 36 || event.keyCode == 76) { self.done(); return nil }
+            // Arrow keys move the selected mark a point at a time, ten with Shift.
+            if flags.isEmpty || flags == [.shift], self.state.selectedID != nil,
+               let direction = [123: CGPoint(x: -1, y: 0), 124: CGPoint(x: 1, y: 0),
+                                125: CGPoint(x: 0, y: 1), 126: CGPoint(x: 0, y: -1)][event.keyCode] {
+                let step = self.state.captureScale * (flags == [.shift] ? 10 : 1)
+                self.state.nudgeSelected(by: CGPoint(x: direction.x * step, y: direction.y * step))
+                return nil
+            }
             if flags.isEmpty {
                 switch event.keyCode {
                 case 51, 117: // delete keys
@@ -190,8 +201,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func documentChanged() {
-        revision += 1
         schedulePrewarm()
+    }
+
+    /// A label still being typed becomes part of the document before any
+    /// result leaves the editor; without this, Done or Copy pressed with the
+    /// text field open produced the shot without that label.
+    private func finishTyping() {
+        if state.editingTextID != nil { state.commitTextEditing() }
     }
 
     /// Once edits pause, renders and encodes the result in the background, so
@@ -237,6 +254,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func copyResult() {
+        finishTyping()
         let scale = state.captureScale
         withResult(encoded: true) { image, png, _ in
             ImageWriter.copyToClipboard(image, png: png, scale: scale)
@@ -245,6 +263,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func saveResult() {
+        finishTyping()
         let target = state.savedURL ?? ImageWriter.uniqueURL(
             in: SettingsStore.shared.directory(for: .screenshot),
             fileName: ImageWriter.suggestedFileName(ext: SettingsStore.shared.imageFormat.fileExtension))
@@ -277,6 +296,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     /// after any capture write; a drag from the card waits for them, so it
     /// always carries the edits.
     func done() {
+        finishTyping()
         let target = persistTarget()
         let scale = state.captureScale
         let savedURL = state.savedURL
@@ -304,6 +324,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     /// reuses the file from an earlier drag or Save when nothing changed since,
     /// and the prewarmed render and PNG otherwise.
     func persistResult() -> URL? {
+        finishTyping()
         if let persisted, persisted.revision == revision,
            FileManager.default.fileExists(atPath: persisted.url.path) {
             return persisted.url
@@ -332,6 +353,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func saveResultAs() {
+        finishTyping()
         guard let window else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png, .jpeg]
@@ -345,6 +367,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func pinResult() {
+        finishTyping()
         let scale = state.captureScale
         withResult(encoded: false) { image, _, _ in
             PinWindowController.pin(cgImage: image, scale: scale)
@@ -782,16 +805,17 @@ struct EditorStatusBar: View {
 
     private var hint: String {
         switch state.tool {
-        case .select: return state.selectedID == nil ? "Click a mark to select it" : "Drag to move  ·  handles resize  ·  ⌫ deletes"
-        case .arrow: return "Drag to draw an arrow"
-        case .line: return "Drag to draw a line"
-        case .rect: return "Drag to draw a rectangle"
-        case .ellipse: return "Drag to draw an ellipse"
+        case .select: return state.selectedID == nil ? "Click a mark to select it" : "Drag or use the arrow keys to move  ·  handles resize  ·  ⌫ deletes"
+        case .arrow: return "Drag to draw an arrow  ·  Shift keeps it straight"
+        case .line: return "Drag to draw a line  ·  Shift keeps it straight"
+        case .rect: return "Drag to draw a rectangle  ·  Shift makes a square"
+        case .ellipse: return "Drag to draw an ellipse  ·  Shift makes a circle"
         case .freehand: return "Draw freely"
         case .highlight: return "Drag across what matters to highlight it"
         case .text: return "Click to place text  ·  Return to finish"
         case .counter: return "Click to drop number \(state.counterNext)"
-        case .redact: return "Drag over anything private to pixelate it"
+        case .redact: return "Drag over anything private to cover it with a solid bar"
+        case .pixelate: return "Drag over an area to pixelate it  ·  nothing under it can be read back"
         case .crop: return state.cropDraft == nil ? "Drag to choose the crop" : "Return applies  ·  Esc cancels"
         }
     }
